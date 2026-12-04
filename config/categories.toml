@@ -1,143 +1,305 @@
 # ---------------------------------------------------------------------------
-# Sparrow issue classification rules
+# Sparrow issue classification rules  (v2 - no "Others")
 # ---------------------------------------------------------------------------
-# Every issue gets EXACTLY ONE category. Signals are scored, strongest first:
+# Every issue gets EXACTLY ONE real category. How it is chosen:
 #
-#   1. Labels (confidence HIGH)
-#        - `labels`: exact label names. Matching ignores case, accents, spaces,
-#          "-" and "_" ("add-user", "Add User" and "add_user" are equal).
-#        - scoped labels: with `scoped_label_prefix = "Type"`, a label such as
-#          "Type::Billing" that is not mapped below becomes its own category.
-#        - `label_keywords`: groups of words; a label containing ALL words of a
-#          group matches (e.g. ["project", "user"] matches "project-user").
-#          MEDIUM alone, HIGH when the title agrees.
-#   2. Title (confidence MEDIUM)
-#        - `signatures`: combinations of CONCEPTS (defined in [concepts]) that
-#          must all appear in the title. The longest matching signature wins,
-#          so "Add new user to project" -> ADD+USER+PROJECT beats CREATE+USER.
-#          Names, e-mails, IDs, dates and numbers are removed first, so
-#          "Add user John to project ABC" and "Add Sarah to workspace X-12"
-#          look the same to the classifier.
-#        - `patterns`: regular expressions tried on the lower-case, accent-free
-#          title AND on its entity-free shape ("add <name> to <name>"), for
-#          shapes concepts can't express.
-#        - `keywords`: weak single words (confidence LOW).
-#   3. Description: same signatures, weaker (confidence LOW).
-#   4. Similar titles: an issue nothing matched, whose title shares >= 50 % of
-#      its words with issues already classified, inherits their category (LOW).
-#   5. Otherwise -> `default_category`.
+#  0. Manual override (always wins):
+#       - config/overrides.toml        iid = "Category"
+#       - a GitLab label category::xxx  (xxx = a category name or one of its labels)
+#  1. Score of each category, from 4 fields:
+#                                     field weight ([weights] below)
+#       GitLab labels                 x 3
+#       title                         x 3
+#       issue-template sections       x 2   (## headings, **Field:** lines, ticked [x] boxes)
+#       rest of the description       x 1   (code blocks, logs, unticked boxes ignored)
+#     Inside a field a category earns:
+#       signature  (all concepts of a combination present)  2 + 1 per concept
+#       pattern    (regular expression)                     4
+#       strong_keywords  (decisive words, tool names)       3.5 (+0.5 per extra one)
+#       keywords   (synonyms, variants, abbreviations, typos) 1 each, max 3
+#     Labels: exact label 5, label_keywords group 3.
+#     Then x `weight` of the category. Best score wins if >= min_score.
+#  2. Otherwise: nearest neighbours. TF-IDF + cosine similarity with the issues
+#     already classified (scikit-learn, computed locally, nothing sent anywhere).
+#  3. Otherwise (empty text, nothing similar): the most frequent category.
 #
-# `priority` is added to title/description scores to break real conflicts
-# (e.g. "Error when creating a project" is a Technical Issue, not a request).
+# Text is normalised first: lower case, accents removed, punctuation removed,
+# names / e-mails / IDs / dates / numbers masked. Plural and verb endings are
+# tolerated (user/users, ajout/ajouter/ajoutee, export/exported/exporting).
+# Write terms WITHOUT accents and in lower case.
 #
-# Use the "Classification details" section of the dashboard, or
-#     python scripts/inspect_labels.py
-# to see unmapped labels and recurring title patterns, then extend this file.
-# Changes apply on the next browser refresh, no restart needed.
+# Ties: the category listed first wins. The order is also the stacking order of
+# the monthly chart (first = bottom).
 #
-# `color` is optional; default colours live in sparrow_dashboard/theme.py.
+# Tune it with:   python scripts/analyze_issues.py   (report in reports/)
+# Changes apply on the next browser refresh.
 # ---------------------------------------------------------------------------
 
-default_category = "Others"
-scoped_label_prefix = "Type"
-use_title = true
-use_description = true
-use_similarity = true
-similarity_threshold = 0.5
-min_score = 20
+scoped_label_prefix = "Type"        # Type::Data In -> category "Data In"
+override_label_prefix = "category"  # category::minio -> forced to "Storage / MinIO"
+min_score = 3
+# fallback_category = "Technical Issue"   # default: the most frequent category
+
+[weights]
+labels = 3.0
+title = 3.0
+template = 2.0
+description = 1.0
+
+[similarity]
+enabled = true
+neighbours = 5
+
+[confidence]     # 0-100 score thresholds
+high = 70
+medium = 40
 
 # ---------------------------------------------------------------------------
-# Concepts: synonyms (English + French) that mean the same thing.
-# Plural / -ed / -ing endings are tolerated automatically.
+# Concepts: groups of synonyms (EN + FR + abbreviations + common typos).
 # ---------------------------------------------------------------------------
 [concepts]
-ADD = ["add", "grant", "give", "invite", "assign", "include", "enrol", "enroll",
-       "attach", "ajouter", "ajout", "ajoute", "donner", "inviter", "rattacher", "affecter"]
-REMOVE = ["remove", "delete", "revoke", "offboard", "deactivate", "disable", "supprimer",
-          "retirer", "desactiver", "revoquer"]
-CREATE = ["create", "creation", "new", "set up", "setup", "open", "register", "provision", "onboard", "onboarding",
-          "creer", "nouveau", "nouvel", "nouvelle", "ouvrir", "ouverture"]
-USER = ["user", "member", "account", "person", "people", "colleague", "employee", "contributor",
-        "developer", "utilisateur", "collaborateur", "membre", "compte", "personne", "login",
-        "username"]
-ACCESS = ["access", "permission", "right", "role", "privilege", "acces", "droit", "habilitation"]
-PROJECT = ["project", "workspace", "repo", "repository", "space", "projet", "espace", "depot", "group"]
-DATA = ["data", "dataset", "file", "csv", "excel", "xlsx", "table", "records", "donnee", "fichier",
-        "database", "report", "dump"]
-IMPORT = ["import", "upload", "ingest", "ingestion", "load data", "load file",
-          "loading", "feed", "integrate", "integration", "push data", "importer", "charger",
-          "chargement", "televerser", "deposer", "alimenter", "alimentation"]
-EXPORT = ["export", "extract", "extraction", "download", "dump", "retrieve",
-          "pull data", "get data", "exporter", "extraire", "telecharger", "recuperer"]
+ADD = ["add", "adding", "grant", "give", "invite", "assign", "include", "enrol", "enroll", "attach", "put",
+       "ajout", "ajouter", "rajout", "rajouter", "donner", "inviter", "rattacher", "affecter", "inscrire",
+       "mettre dans", "integrer dans"]
+REMOVE = ["remove", "delete", "revoke", "offboard", "deactivate", "disable", "supprimer", "suppression",
+          "retirer", "retrait", "enlever", "desactiver", "revoquer", "depart"]
+CREATE = ["create", "creation", "new", "set up", "setup", "register", "provision", "onboard", "onboarding",
+          "initialize", "creer", "cree", "nouveau", "nouvel", "nouvelle", "ouvrir", "ouverture", "mise en place",
+          "mettre en place", "provisionner", "instancier", "initialiser"]
+USER = ["user", "member", "account", "person", "people", "colleague", "employee", "contributor", "developer",
+        "intern", "consultant", "joiner", "utilisateur", "utilisatrice", "collaborateur", "collaboratrice",
+        "membre", "compte", "personne", "stagiaire", "prestataire", "agent", "arrivant", "username", "uid",
+        "matricule", "usr", "util"]
+ACCESS = ["access", "acces", "acess", "accss", "permission", "permision", "right", "droit", "role",
+          "privilege", "habilitation", "authorization", "authorisation", "autorisation", "read only",
+          "write access", "lecture seule", "ecriture"]
+AUTH = ["login", "log in", "logon", "sign in", "connexion", "se connecter", "connecter", "password",
+        "mot de passe", "mdp", "pwd", "sso", "ldap", "active directory", "ad group", "groupe ad", "2fa", "mfa",
+        "otp", "credentials", "identifiant", "compte bloque", "locked", "verrouille", "unlock", "debloquer",
+        "reset password", "reinitialiser"]
+PROJECT = ["project", "workspace", "repo", "repository", "namespace", "tenant", "group", "projet",
+           "espace projet", "espace de travail", "depot", "groupe", "proj", "prj"]
+DATA = ["data", "dataset", "file", "csv", "excel", "xlsx", "parquet", "json", "table", "records", "donnee",
+        "donnees", "fichier", "database", "base de donnees", "bdd", "db", "report", "dump", "jeu de donnees"]
+IMPORT = ["import", "upload", "ingest", "ingestion", "load data", "load file", "loading", "feed", "integrate",
+          "integration", "push data", "importer", "charger", "chargement", "televerser", "deposer", "depot de",
+          "alimenter", "alimentation", "injecter", "inserer", "ul"]
+EXPORT = ["export", "extract", "extraction", "download", "retrieve", "pull data", "get data", "exporter",
+          "exportation", "extraire", "telecharger", "telechargement", "recuperer", "recuperation", "livraison",
+          "mise a disposition", "dl"]
 PROBLEM = ["error", "bug", "crash", "fail", "failure", "failed", "failing", "broken", "not working",
-           "does not work", "doesn t work", "doesnt work", "dont work", "don t work", "cannot",
-           "can t", "cant", "unable", "impossible", "exception", "timeout", "time out", "down",
-           "outage", "issue with", "problem", "incident", "slow", "freeze", "stuck", "blocked",
-           "erreur", "panne", "plante", "bloque", "probleme", "ne marche pas", "ne fonctionne pas",
-           "fonctionne plus", "marche plus", "lent", "wrong", "incorrect", "missing",
-           "manquant", "faux"]
-QUESTION = ["how to", "how do", "how can", "how should", "how does", "is it possible", "question",
-            "help", "need help", "what is", "where can", "where is", "guidance", "explain",
-            "comment faire", "comment je", "comment on", "comment puis", "est ce que", "aide", "besoin d aide", "pourquoi"]
+           "does not work", "doesn t work", "doesnt work", "dont work", "don t work", "cannot", "can t", "cant",
+           "unable", "impossible", "exception", "timeout", "time out", "down", "outage", "issue with", "problem",
+           "incident", "slow", "freeze", "stuck", "blocked", "unavailable", "unreachable", "erreur", "err",
+           "panne", "plante", "plantage", "bloque", "probleme", "pb", "pbm", "souci", "anomalie",
+           "dysfonctionnement", "ne marche pas", "ne fonctionne pas", "fonctionne plus", "marche plus", "ko",
+           "lent", "lenteur", "echec", "echoue", "inaccessible", "indisponible", "wrong", "incorrect", "missing",
+           "manquant", "faux", "traceback", "stacktrace"]
+QUESTION = ["how to", "how do", "how can", "how should", "how does", "is it possible", "question", "help",
+            "need help", "what is", "where can", "where is", "guidance", "explain", "clarification",
+            "comment faire", "comment je", "comment on", "comment puis", "comment", "est ce que", "est il possible",
+            "peut on", "possible de", "y a t il", "savoir si", "aide", "besoin d aide", "pourquoi",
+            "renseignement", "information sur"]
+INCREASE = ["increase", "extend", "extension", "upgrade", "more", "raise", "bump", "scale up", "augmenter",
+            "augmentation", "agrandir", "rehausser", "plus de", "besoin de plus", "insuffisant", "full", "plein",
+            "sature"]
+RESOURCE = ["quota", "limit", "limite", "cpu", "vcpu", "core", "coeur", "ram", "memory", "memoire", "gpu", "disk",
+            "disque", "disk space", "storage space", "espace disque", "capacity", "capacite", "resource", "ressource", "storage size",
+            "volume", "pvc", "taille"]
+FEATURE = ["feature", "fonctionnalite", "evolution", "enhancement", "improvement", "amelioration", "suggestion",
+           "proposition", "would be nice", "souhait", "request for change", "rfc", "nouvelle option"]
 
 # ---------------------------------------------------------------------------
-# Categories (order = tie-break priority + legend order)
+# Categories. Order = tie-break priority and chart stacking order.
+# `color`: fixed colour everywhere (chart, legend, badges, tables). The palette
+# was checked for colour-blind readers: neighbours in this order stay distinct.
 # ---------------------------------------------------------------------------
+
+# ---- Request types (what is asked) -----------------------------------------
 [[categories]]
 name = "Technical Issue"
-priority = 25
-labels = ["Technical Issue", "Type::Technical Issue", "bug", "incident", "defect", "error",
-          "technical", "tech", "outage", "regression", "erreur"]
-label_keywords = [["bug"], ["incident"], ["technical"], ["error"], ["failure"]]
+description = "Bugs, errors, incidents, slowness not tied to one specific platform component."
+color = "#2563EB"   # strong blue
+weight = 1.0        # listed first: wins a tie against an action ("Erreur lors du chargement");
+                    # a named component (strong keyword, 3.5) still beats it
+labels = ["Technical Issue", "bug", "incident", "defect", "error", "technical", "tech", "outage",
+          "regression", "erreur", "anomalie", "type::bug", "type::incident"]
+label_keywords = [["bug"], ["incident"], ["technical"], ["error"], ["failure"], ["anomalie"], ["defect"]]
 signatures = [["PROBLEM"]]
+# several problem words = clearly a problem ("Bug: export button broken")
+keywords = ["bug", "broken", "crash", "error", "erreur", "fail", "failed", "ko", "plante", "echec", "timeout",
+            "bloque", "stack trace", "logs", "crashloop", "oom", "exit code", "segfault", "corrupted", "corrompu",
+            "redemarrer", "restart", "reboot"]
+
+[[categories]]
+name = "Data Out"
+description = "Extracting, exporting or delivering data out of the platform."
+color = "#F97316"   # strong orange
+labels = ["Data Out", "data-out", "export", "data-extraction", "extraction", "download"]
+label_keywords = [["data", "out"], ["export"], ["extraction"], ["extract"]]
+signatures = [["EXPORT", "DATA"], ["EXPORT"]]
+patterns = ['^data\s*out\b']
+keywords = ["sortie de donnees", "envoi", "partage de donnees", "transfer out", "egress"]
 
 [[categories]]
 name = "Add User To Project"
-labels = ["Add User To Project", "Type::Add User To Project", "add user", "user access",
-          "project user", "project-user", "user-request", "access request", "add-user"]
-label_keywords = [["user", "project"], ["access"], ["member"], ["add", "user"], ["permission"]]
-signatures = [["ADD", "USER", "PROJECT"], ["ADD", "ACCESS", "PROJECT"], ["ACCESS", "PROJECT"],
-              ["ADD", "ACCESS"], ["ADD", "USER"], ["ACCESS", "USER"], ["ADD", "PROJECT"]]
+description = "Add an existing person to a project, workspace, group or repository."
+color = "#10B981"   # emerald
+labels = ["Add User To Project", "add user", "user access", "project user", "project-user", "user-request",
+          "access request", "add-user"]
+label_keywords = [["user", "project"], ["member"], ["add", "user"]]
+signatures = [["ADD", "USER", "PROJECT"], ["ADD", "ACCESS", "PROJECT"], ["ADD", "USER"], ["ADD", "PROJECT"],
+              ["USER", "PROJECT"]]
 patterns = ['\b(add|grant|give)\b\s+\w+(\s+\w+)?\s+(to|on|in|into)\s+(the\s+)?(project|workspace|repo|group)\b',
-            # entity-aware: matched on the title shape, e.g. "Please add Alice to Atlas"
-            # -> "please add <name> to <name>"
-            '\b(add|invite|ajouter)\s+<(name|email)>\s+(to|in|on|into|au|a|dans)\s+<(name|id)>']
+            # entity-aware, on the title shape: "Please add Alice to Atlas" -> "please add <name> to <name>"
+            '\b(add|invite|ajouter|rajouter)\s+<(name|email)>\s+(to|in|on|into|au|a|dans)\s+<(name|id)>']
+
+[[categories]]
+name = "Access & Permissions"
+description = "Access rights, roles, login, password, SSO / LDAP / AD groups (not adding someone to a project)."
+color = "#8B5CF6"   # violet
+labels = ["access", "acces", "permission", "permissions", "rights", "droits", "habilitation", "iam", "auth",
+          "type::access"]
+label_keywords = [["access"], ["permission"], ["habilitation"], ["droit"]]
+signatures = [["ACCESS", "USER"], ["ACCESS"], ["AUTH"]]
+# several access words = clearly an access matter ("Cannot login with SSO")
+keywords = ["sso", "ldap", "password", "mot de passe", "mdp", "login", "connexion", "habilitation", "droit",
+            "role", "bloque", "locked", "verrouille", "revoke", "revoquer", "group membership"]
+
+[[categories]]
+name = "Data In"
+description = "Importing, uploading or ingesting data into the platform."
+color = "#CA8A04"   # dark yellow
+labels = ["Data In", "data-in", "data-ingestion", "import", "upload", "ingestion"]
+label_keywords = [["data", "in"], ["import"], ["upload"], ["ingestion"]]
+signatures = [["IMPORT", "DATA"], ["IMPORT"]]
+patterns = ['^data\s*in\b']
+keywords = ["entree de donnees", "ingress", "pipeline d alimentation", "flux entrant"]
 
 [[categories]]
 name = "Create New Project"
-labels = ["Create New Project", "Type::Create New Project", "new project", "new-project",
-          "project creation", "project-creation", "create-project"]
+description = "Create a new project, workspace, space or repository."
+color = "#E11D48"   # raspberry
+labels = ["Create New Project", "new project", "new-project", "project creation", "project-creation",
+          "create-project"]
 label_keywords = [["new", "project"], ["project", "creation"], ["create", "project"]]
 signatures = [["CREATE", "PROJECT"]]
 
 [[categories]]
 name = "Create New User"
-labels = ["Create New User", "Type::Create New User", "new user", "new-user", "user creation",
-          "create-user", "new account", "onboarding"]
-label_keywords = [["new", "user"], ["user", "creation"], ["create", "user"], ["new", "account"],
-                  ["onboarding"]]
+description = "Create an account for a new person (onboarding, new joiner)."
+color = "#06B6D4"   # cyan
+labels = ["Create New User", "new user", "new-user", "user creation", "create-user", "new account", "onboarding"]
+label_keywords = [["new", "user"], ["user", "creation"], ["create", "user"], ["new", "account"], ["onboarding"]]
 signatures = [["CREATE", "USER"]]
+keywords = ["new joiner", "nouvel arrivant", "arrivee", "welcome"]
+
+# ---- Platform components (what it is about) -------------------------------
+# These came from the platform's own tool bar (MinIO, Cluster, Grafana, SFS,
+# STG, Studio, API doc). Check their keywords against the analysis report and
+# delete a category if the report shows 0 issue for it.
+[[categories]]
+name = "Storage / MinIO"
+description = "MinIO / S3 object storage: buckets, keys, files stored on the platform."
+color = "#EC4899"   # pink
+labels = ["minio", "storage", "stockage", "s3", "tool::minio", "component::minio"]
+label_keywords = [["minio"], ["storage"], ["stockage"], ["bucket"]]
+strong_keywords = ["minio", "min io", "bucket", "s3", "object storage", "stockage objet", "mc alias"]
+keywords = ["stockage", "storage", "access key", "secret key", "presigned", "versioning", "lifecycle", "objet"]
 
 [[categories]]
-name = "Data In"
-labels = ["Data In", "Type::Data In", "data-in", "data-ingestion", "import", "upload", "ingestion"]
-label_keywords = [["data", "in"], ["import"], ["upload"], ["ingestion"]]
-signatures = [["IMPORT", "DATA"], ["IMPORT"]]
-patterns = ['^data\s*in\b']
+name = "Compute / Cluster"
+description = "Compute cluster, Kubernetes, Spark, jobs, pods, GPUs, runtime environments and libraries."
+color = "#84CC16"   # lime
+labels = ["cluster", "compute", "kubernetes", "k8s", "spark", "tool::cluster", "component::cluster"]
+label_keywords = [["cluster"], ["kubernetes"], ["spark"], ["compute"]]
+strong_keywords = ["cluster", "kubernetes", "k8s", "kube", "kubectl", "pod", "spark", "pyspark", "yarn",
+                   "hadoop", "hdfs", "hive", "slurm", "gpu", "executor", "airflow", "argo"]
+keywords = ["node", "noeud", "job", "batch", "container", "conteneur", "docker", "image", "deployment", "helm",
+            "pip", "conda", "package", "librairie", "library", "lib", "python", "environnement", "environment",
+            "runtime", "calcul", "compute"]
 
 [[categories]]
-name = "Data Out"
-labels = ["Data Out", "Type::Data Out", "data-out", "export", "data-extraction", "extraction",
-          "download"]
-label_keywords = [["data", "out"], ["export"], ["extraction"], ["extract"]]
-signatures = [["EXPORT", "DATA"], ["EXPORT"]]
-patterns = ['^data\s*out\b']
+name = "Monitoring / Grafana"
+description = "Grafana dashboards, metrics, alerting, logs and supervision."
+color = "#6D28D9"   # deep violet
+labels = ["grafana", "monitoring", "supervision", "alerting", "tool::grafana", "component::grafana"]
+label_keywords = [["grafana"], ["monitoring"], ["alerting"]]
+strong_keywords = ["grafana", "prometheus", "alertmanager", "loki", "kibana", "monitoring", "supervision"]
+keywords = ["dashboard", "tableau de bord", "metric", "metrique", "alert", "alerte", "alerting", "panel",
+            "graph", "graphe", "logs"]
 
-# Observed in the GitLab data: several tickets are "how to / how can I" questions.
+[[categories]]
+name = "Studio"
+description = "The Studio workspace: notebooks, Jupyter, IDE, data-science projects in Studio."
+color = "#F59E0B"   # amber
+labels = ["studio", "tool::studio", "component::studio", "jupyter", "notebook"]
+label_keywords = [["studio"], ["jupyter"], ["notebook"]]
+strong_keywords = ["studio", "dss", "dataiku", "jupyter", "jupyterhub", "jupyterlab", "notebook", "rstudio",
+                   "vscode", "code server"]
+keywords = ["kernel", "ide", "scenario", "recipe", "flow"]
+
+[[categories]]
+name = "API"
+description = "Platform APIs: API doc, endpoints, tokens / API keys, Swagger, integrations."
+color = "#0EA5E9"   # sky blue
+labels = ["api", "apidoc", "tool::api", "component::api", "swagger"]
+label_keywords = [["api"], ["apidoc"], ["swagger"]]
+strong_keywords = ["api", "apidoc", "api doc", "swagger", "openapi", "endpoint", "rest api", "webservice",
+                   "web service", "graphql"]
+keywords = ["api key", "cle api", "token", "curl", "requete", "request", "response", "reponse", "status code",
+            "http", "json"]
+
+[[categories]]
+name = "SFS"
+description = "SFS (shared file system): shared folders, mounts, file shares."
+color = "#C2410C"   # burnt orange
+labels = ["sfs", "tool::sfs", "component::sfs"]
+label_keywords = [["sfs"]]
+strong_keywords = ["sfs"]
+keywords = ["shared file system", "file share", "partage", "nfs", "smb", "dossier partage", "repertoire partage",
+            "montage", "mount", "file system", "filesystem"]
+
+[[categories]]
+name = "STG"
+description = "STG (staging / pre-production environment)."
+color = "#14B8A6"   # turquoise
+labels = ["stg", "staging", "preprod", "tool::stg", "component::stg", "env::stg"]
+label_keywords = [["stg"], ["staging"], ["preprod"]]
+strong_keywords = ["stg", "staging", "preprod", "pre prod", "pre production", "preproduction", "uat",
+                   "homologation", "homol"]
+keywords = ["recette", "environnement de test", "test environment", "non prod"]
+
+[[categories]]
+name = "Quotas & Resources"
+description = "More quota, CPU, RAM, GPU, disk space or storage capacity."
+color = "#A21CAF"   # fuchsia
+labels = ["quota", "quotas", "resources", "ressources", "capacity"]
+label_keywords = [["quota"], ["resource"], ["ressource"], ["capacity"]]
+signatures = [["INCREASE", "RESOURCE"]]
+strong_keywords = ["quota", "quotas"]
+keywords = ["limit", "limite", "capacity", "capacite", "ressources", "resources"]
+
+[[categories]]
+name = "Feature Request"
+description = "Evolutions, improvements, new features or options."
+color = "#65A30D"   # green
+labels = ["feature", "enhancement", "evolution", "improvement", "feature request", "amelioration",
+          "type::feature", "type::evolution"]
+label_keywords = [["feature"], ["enhancement"], ["evolution"], ["improvement"]]
+signatures = [["FEATURE"]]
+strong_keywords = ["evolution", "enhancement", "feature request", "amelioration", "improvement",
+                   "nouvelle fonctionnalite", "demande d evolution"]
+keywords = ["roadmap", "besoin", "need", "it would be", "ce serait bien", "pourrait"]
+
 [[categories]]
 name = "Question / How-To"
-priority = -10
-labels = ["question", "Type::Question", "how-to", "howto", "support question", "help"]
-label_keywords = [["question"], ["how", "to"]]
+description = "Questions, how-to, help requests, documentation."
+color = "#BE185D"   # dark pink
+weight = 0.8        # a question about a specific component goes to that component
+labels = ["question", "Type::Question", "how-to", "howto", "support question", "help", "documentation", "doc"]
+label_keywords = [["question"], ["how", "to"], ["documentation"]]
 signatures = [["QUESTION"]]
 patterns = ['\?\s*$']
+keywords = ["documentation", "doc", "tuto", "tutorial", "tutoriel", "guide", "exemple", "example", "best practice",
+            "bonne pratique"]

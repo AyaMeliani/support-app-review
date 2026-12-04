@@ -8,8 +8,10 @@ import pytest
 import requests
 
 from sparrow_dashboard import metrics as m
-from sparrow_dashboard.classifier import Category, ClassifierConfig, discover_patterns, title_template
-from sparrow_dashboard.theme import CATEGORY_COLORS, OTHERS_COLOR
+from sparrow_dashboard.classifier import (
+    Category, ClassifierConfig, discover_patterns, load_overrides, normalize_text, split_description, title_template,
+)
+from sparrow_dashboard.comparison import before_after, legacy_categories, random_sample
 from sparrow_dashboard.config import DEFAULT_CATEGORIES_FILE, Settings, _split_project_reference
 from sparrow_dashboard.demo import demo_snapshot
 from sparrow_dashboard.gitlab_client import (
@@ -25,15 +27,14 @@ from sparrow_dashboard.processing import build_issues_frame
 def config() -> ClassifierConfig:
     return ClassifierConfig(
         categories=[
-            Category("Technical Issue", labels=("bug",), signatures=(("PROBLEM",),), priority=25),
+            Category("Technical Issue", labels=("bug",), signatures=(("PROBLEM",),)),
             Category("Add User To Project", label_keywords=(("user", "project"),),
                      signatures=(("ADD", "USER", "PROJECT"), ("ADD", "PROJECT"))),
             Category("Data In", labels=("import",), signatures=(("IMPORT",),)),
+            Category("Storage / MinIO", labels=("storage",), strong_keywords=("minio", "bucket")),
         ],
         concepts={"PROBLEM": ("error", "not working"), "ADD": ("add", "grant"), "USER": ("user",),
                   "PROJECT": ("project", "workspace"), "IMPORT": ("import", "upload")},
-        default_category="Others",
-        scoped_label_prefix="Type",
     )
 
 
@@ -42,71 +43,131 @@ def rules() -> ClassifierConfig:
     return ClassifierConfig.from_file(DEFAULT_CATEGORIES_FILE)
 
 
-def test_label_match_is_tolerant_and_high_confidence(config):
+def test_label_match_is_tolerant(config):
     r = config.classify(["technical-issue"])
-    assert (r.category, r.confidence, r.source) == ("Technical Issue", "High", "label")
+    assert (r.category, r.source) == ("Technical Issue", "rules") and "label" in r.reason
     assert config.classify(["DATA_IN"]).category == "Data In"
 
 
-def test_first_configured_category_wins_with_several_labels(config):
-    assert config.classify(["import", "bug"]).category == "Technical Issue"
-
-
-def test_labels_beat_title(config):
-    r = config.classify(["bug"], "Add user John to project X")
-    assert r.category == "Technical Issue" and r.confidence == "High"
+def test_label_and_title_agreeing_give_high_confidence(config):
+    r = config.classify(["bug"], "Error when opening the page")
+    assert (r.category, r.confidence) == ("Technical Issue", "High")
+    assert "label: 'bug'" in r.reason and "title: 'error'" in r.reason
 
 
 def test_fuzzy_label_keywords(config):
-    r = config.classify(["project-user"], "something")
-    assert (r.category, r.confidence) == ("Add User To Project", "Medium")
-    r = config.classify(["project-user"], "Add Ahmed to project Z")
-    assert (r.category, r.confidence) == ("Add User To Project", "High")
+    assert config.classify(["project-user"], "something").category == "Add User To Project"
 
 
-def test_unknown_labels_go_to_default(config):
-    r = config.classify(["priority::high"])
-    assert (r.category, r.source, r.confidence) == ("Others", "default", "None")
-    assert config.classify([]).category == "Others"
-
-
-def test_scoped_label_creates_category(config):
-    assert config.classify(["Type::Billing"]).category == "Billing"
+def test_strong_keyword_beats_one_generic_concept(config):
+    r = config.classify([], "Upload error on minio")
+    assert r.category == "Storage / MinIO"
+    assert "runner-up" in r.reason  # the ambiguity is visible to the reader
 
 
 def test_title_patterns_ignore_entities(config):
-    titles = ["Add user John to project X", "Add user Sarah to project Y", "Grant user Ahmed access to workspace Z-12"]
-    for title in titles:
-        r = config.classify([], title)
-        assert (r.category, r.confidence) == ("Add User To Project", "Medium"), title
+    for title in ["Add user John to project X", "Add user Sarah to project Y", "Grant user Ahmed access to workspace Z-12"]:
+        assert config.classify([], title).category == "Add User To Project", title
 
 
-def test_problem_priority_beats_request(config):
-    assert config.classify([], "Error when adding user to project").category == "Technical Issue"
+def test_identifiers_are_masked_but_tool_names_are_kept():
+    assert normalize_text("k8s pod on S3 bucket PX-204, ticket 12345 by jane.doe@corp.com") == "k8s pod on s3 bucket ticket by"
 
 
+def test_manual_overrides_win(config, tmp_path):
+    f = tmp_path / "overrides.toml"
+    f.write_text('[overrides]\n7 = "Data In"\n8 = "minio"\n', encoding="utf-8")
+    cfg = ClassifierConfig(categories=config.categories, concepts=config.concepts, overrides=load_overrides(f))
+    r = cfg.classify(["bug"], "Error everywhere", iid=7)
+    assert (r.category, r.confidence, r.source) == ("Data In", "Manual", "manual override")
+    assert cfg.classify([], "x", iid=8).category == "Storage / MinIO"  # a label alias works too
+
+
+def test_category_label_forces_the_category(config):
+    r = config.classify(["bug", "category::Data In"], "Error when adding user to project")
+    assert (r.category, r.confidence) == ("Data In", "Manual")
+    assert config.classify(["category::Billing"], "x").category == "Billing"  # unknown -> its own category
+
+
+def test_unknown_override_category_is_reported(config):
+    with pytest.raises(ValueError, match="Nope"):
+        ClassifierConfig(categories=config.categories, concepts=config.concepts, overrides={3: "Nope"})
+
+
+def test_every_issue_gets_a_real_category(config):
+    titles = ["Import sales cube for Atlas", "Import sales cube for Orion", "Import sales cube for Helios",
+              "Sales cube refresh Nova", "oui", "", "???", "Urgent !!!"]
+    results = config.classify_many([{"iid": n, "title": t} for n, t in enumerate(titles)])
+    assert all(r.category in config.names for r in results)
+    assert not any(r.category in ("Others", "Unknown") for r in results)
+    # no rule matches "refresh", but the title looks like the "import sales cube" issues
+    assert (results[3].category, results[3].source) == ("Data In", "similar issues")
+    assert results[3].confidence in ("Low", "Medium")  # never High: it is only a resemblance
+    assert "similar to #" in results[3].reason
+    assert results[5].source == "fallback" and results[5].category == "Data In"  # most frequent category
+
+
+def test_issue_template_sections_are_read():
+    template, free = split_description(
+        "## Type de demande\n- [x] Accès MinIO\n- [ ] Grafana\n\n**Projet :** Atlas\n\n"
+        "```\nimport pandas\nERROR: boom\n```\nMerci <!-- hidden -->")
+    assert "Type de demande" in template and "Accès MinIO" in template and "Projet" in template
+    assert "Grafana" not in template + free          # unticked option ignored
+    assert "ERROR" not in free and "hidden" not in free  # code blocks and comments ignored
+    assert "Merci" in free
+
+
+def test_template_beats_noisy_description(rules):
+    desc = "### Outil concerné\n- [x] MinIO\n- [ ] Grafana\n- [ ] Cluster\n\nLe import plante:\n```\nError\n```"
+    r = rules.classify([], "Demande", desc)
+    assert r.category == "Storage / MinIO" and "template: 'minio'" in r.reason
+
+
+# Realistic titles written for the tests (French / English, abbreviations, typos).
 @pytest.mark.parametrize("title, expected", [
     ("Add user John to project X", "Add User To Project"),
     ("Ajouter Ahmed au projet Atlas", "Add User To Project"),
-    ("Create project ABC", "Create New Project"),
-    ("Create project TEST", "Create New Project"),
-    ("New user request for jane.doe@corp.com", "Create New User"),
-    ("Create account for Ahmed", "Create New User"),
-    ("Add new user to project Orion", "Add User To Project"),
     ("Please add Alice Martin to Atlas", "Add User To Project"),
+    ("Rajouter jane.doe@corp.com dans le groupe Risk", "Add User To Project"),
+    ("Create project ABC", "Create New Project"),
+    ("Création projet PX-204", "Create New Project"),
+    ("New user request for jane.doe@corp.com", "Create New User"),
+    ("Nouvel arrivant : Sarah Lee", "Create New User"),
     ("Onboarding new employee Bob", "Create New User"),
     ("Import data from CSV", "Data In"),
-    ("Upload data for Q3", "Data In"),
+    ("Chargement du fichier clients.xlsx", "Data In"),
     ("Data in - sales 2024-05-01", "Data In"),
     ("Export data to Excel", "Data Out"),
-    ("Extract data for audit", "Data Out"),
-    ("Data out", "Data Out"),
+    ("Extraction des données risque Q3", "Data Out"),
+    ("Besoin d'un export de stock.csv", "Data Out"),
     ("Login not working", "Technical Issue"),
+    ("Application KO depuis ce matin", "Technical Issue"),
+    ("Bug: export button broken", "Technical Issue"),
+    ("Erreur lors du chargement de Orion", "Technical Issue"),
+    ("Mot de passe bloqué pour David", "Access & Permissions"),
+    ("Cannot login with SSO", "Access & Permissions"),
+    ("Demande d'habilitation pour Chloé", "Access & Permissions"),
+    ("Acess request for Bruno", "Access & Permissions"),          # typo
+    ("Accès bucket MinIO Atlas", "Storage / MinIO"),
+    ("Cannot list objects in S3 bucket", "Storage / MinIO"),
+    ("Pod en CrashLoopBackOff sur le cluster", "Compute / Cluster"),
+    ("Install pyspark library on k8s", "Compute / Cluster"),
+    ("Dashboard Grafana vide", "Monitoring / Grafana"),
+    ("Jupyter kernel dies in Studio", "Studio"),
+    ("Token API expiré", "API"),
+    ("Swagger apidoc not loading", "API"),
+    ("Montage SFS impossible", "SFS"),
+    ("Déploiement en STG KO", "STG"),
+    ("Augmenter le quota CPU de Nova", "Quotas & Resources"),
+    ("Increase memory limit for Zephyr", "Quotas & Resources"),
+    ("Evolution : filtre par date", "Feature Request"),
+    ("Amélioration de l'export", "Feature Request"),
     ("How to create a folder using python?", "Question / How-To"),
-    ("oui", "Others"),
+    ("Comment partager un fichier ?", "Question / How-To"),
 ])
 def test_default_rules_on_realistic_titles(rules, title, expected):
-    assert rules.classify([], title).category == expected
+    r = rules.classify([], title)
+    assert r is not None and r.category == expected, (title, r)
 
 
 def test_description_is_a_weak_signal(rules):
@@ -114,12 +175,16 @@ def test_description_is_a_weak_signal(rules):
     assert (r.category, r.confidence) == ("Data Out", "Low")
 
 
-def test_similarity_pass_rescues_lookalike_titles(config):
-    issues = [{"title": "Add user Ann to project Atlas reporting"},
-              {"title": "Add user Bob to project Atlas reporting"},
-              {"title": "Reporting user project Atlas"}]
-    results = config.classify_many(issues)
-    assert results[2].category == "Add User To Project" and results[2].confidence == "Low"
+def test_accuracy_on_demo_data(rules):
+    """The demo generator knows the true type of each issue: the rules must find >= 90 % of them,
+    and High-confidence results must be right almost always."""
+    issues = demo_snapshot().issues
+    results = rules.classify_many(issues)
+    pairs = [(r, i["_demo_category"]) for r, i in zip(results, issues) if i["_demo_category"]]
+    assert sum(r.category == truth for r, truth in pairs) / len(pairs) >= 0.90
+    high = [(r, truth) for r, truth in pairs if r.confidence == "High"]
+    assert sum(r.category == truth for r, truth in high) / len(high) >= 0.97
+    assert {r.category for r in results} <= set(rules.names)
 
 
 def test_title_template_and_patterns(rules):
@@ -128,19 +193,32 @@ def test_title_template_and_patterns(rules):
     assert len(pats) == 1 and pats[0].count == 2
 
 
-def test_default_categories_file_loads(rules):
-    assert rules.default_category == "Others"
-    assert "Data Out" in [c.name for c in rules.categories]
-    colors = rules.color_map(["Others", "Data In", "Technical Issue"])
-    assert colors["Others"] == OTHERS_COLOR
-    assert colors["Data In"] == CATEGORY_COLORS["Data In"]
-    # colour is tied to the category, not to which categories are present
-    assert rules.color_map(["Data In"])["Data In"] == colors["Data In"]
+def test_category_colours_come_from_the_rules_file(rules):
+    colors = rules.color_map(rules.names)
+    assert all(colors[c.name] == c.color for c in rules.categories)
+    assert len(set(colors.values())) == len(colors)                      # one distinct colour each
+    greys = {"#9aa5b1", "#c3cad4", "#808080", "#999999"}
+    assert not greys & {v.lower() for v in colors.values()}
+    assert rules.color_map(["Data In"])["Data In"] == colors["Data In"]  # tied to the category
+    assert rules.color_map(["Billing"])["Billing"].startswith("#")       # category created by a label
 
 
 def test_undefined_concept_is_reported():
     with pytest.raises(ValueError, match="UNKNOWN"):
         ClassifierConfig(categories=[Category("X", signatures=(("UNKNOWN",),))])
+
+
+def test_before_after_and_sample(rules):
+    issues = demo_snapshot(months=2).issues
+    df = build_issues_frame(issues, rules)
+    before = legacy_categories(issues)
+    assert before is not None and "Others" in before        # the v1 engine had an "Others" bucket
+    table = before_after(before, df["category"], rules.ordered_names(df["category"]))
+    others = table[table["Category"] == "Others"].iloc[0]
+    assert others["After"] == 0 and others["Before (v1)"] > 0
+    assert table["After"].sum() == table["Before (v1)"].sum() == len(df)
+    smp = random_sample(df, 30, seed=1)
+    assert len(smp) == 30 and smp.equals(random_sample(df, 30, seed=1))
 
 
 # --------------------------------------------------------------------------- #
@@ -168,7 +246,7 @@ def test_resolution_time_and_missing_dates(config):
     assert pd.isna(df.loc[3, "resolution_days"]) and df.loc[3, "state"] == "closed"
     assert pd.isna(df.loc[4, "resolution_days"])
     assert df.loc[1, "category"] == "Technical Issue"
-    assert df.loc[2, "category"] == "Others"
+    assert df.loc[2, "category"] in config.names  # no rule matched: still a real category
 
 
 def test_kpis_and_monthly_counts(config):
@@ -189,7 +267,7 @@ def test_kpis_and_monthly_counts(config):
 
     months = m.month_index(f.start, f.end)
     created = m.created_between(base, f.start_ts, f.end_exclusive_ts)
-    matrix = m.monthly_by_category(created, months, ["Technical Issue", "Data In", "Others"])
+    matrix = m.monthly_by_category(created, months, config.ordered_names(df["category"]))
     assert matrix.sum().sum() == 3          # each issue counted once
     assert matrix.loc["2025-02-01", "Technical Issue"] == 1
 

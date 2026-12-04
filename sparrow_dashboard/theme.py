@@ -6,12 +6,11 @@ Colour meaning (never decorative):
 * Green  -> closed / success
 * Orange -> open / in progress
 * Red    -> needs attention
-* Violet, teal, magenta, sky... -> issue categories (one fixed colour each)
+* Issue categories -> one vivid fixed colour each, set in config/categories.toml
 
-The category palette was checked with a colour-vision-deficiency validator in
-the stacking order below (adjacent pairs stay distinguishable for deutan /
-protan / tritan readers). It deliberately avoids the status hues so a category
-is never confused with "open" or "closed".
+The category palette (in config/categories.toml) was checked with a
+colour-vision-deficiency validator in the stacking order of the file: adjacent
+pairs stay distinguishable for deutan / protan / tritan readers.
 """
 
 from __future__ import annotations
@@ -40,26 +39,16 @@ PAGE_BG = "#f4f6fb"
 FONT = "Inter, 'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif"
 
 # --- categories ---------------------------------------------------------------- #
-# Fixed colour per business category (same colour in every chart, table and badge).
-CATEGORY_COLORS: dict[str, str] = {
-    "Technical Issue": "#6a4ce2",      # violet
-    "Add User To Project": "#00a896",  # teal
-    "Create New Project": "#e3a008",   # gold
-    "Create New User": "#e0569b",      # magenta
-    "Data In": "#2f9bd6",              # sky
-    "Data Out": "#8e44ad",             # purple
-    "Question / How-To": "#5c7cfa",    # periwinkle
-}
-OTHERS_COLOR = "#9aa5b1"     # neutral grey: "Others" must never compete for attention
-OVERFLOW_COLOR = "#c3cad4"
-# Spare colours for categories created from scoped labels (Type::Something).
-CATEGORY_PALETTE = ["#6a4ce2", "#00a896", "#e3a008", "#e0569b", "#2f9bd6", "#8e44ad", "#5c7cfa",
-                    "#c2410c", "#4d7c0f", "#be185d"]
+# Each category's colour is set in config/categories.toml (`color`), so it is the
+# same in the chart, legend, badges and tables. These vivid spares are used only
+# for categories created on the fly by a ``Type::X`` / ``category::X`` label.
+CATEGORY_PALETTE = ["#7C3AED", "#0891B2", "#D97706", "#DB2777", "#16A34A", "#4F46E5", "#EA580C", "#0D9488"]
 
 STATE_COLORS = {"opened": ORANGE, "closed": GREEN}
 STATE_BADGES = {"opened": "🟠 Open", "closed": "🟢 Closed"}
-CONFIDENCE_COLORS = {"High": GREEN, "Medium": BLUE, "Low": ORANGE, "None": OTHERS_COLOR}
-CONFIDENCE_BADGES = {"High": "🟢 High", "Medium": "🔵 Medium", "Low": "🟠 Low", "None": "⚪ None"}
+CONFIDENCE_COLORS = {"Manual": PURPLE, "High": GREEN, "Medium": BLUE, "Low": ORANGE}
+CONFIDENCE_BADGES = {"Manual": "🟣 Manual", "High": "🟢 High", "Medium": "🔵 Medium", "Low": "🟠 Low"}
+NEUTRAL = "#9aa5b1"     # neutral grey for non-category UI elements only
 
 
 def tint(hex_color: str, alpha: float) -> str:

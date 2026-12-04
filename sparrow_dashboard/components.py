@@ -102,7 +102,7 @@ def insight(text: str, color: str, soft: str, icon: str = "") -> None:
 def category_badges(names: list[str], colors: dict[str, str], counts: dict[str, int] | None = None) -> None:
     items = []
     for n in names:
-        c = colors.get(n, t.OTHERS_COLOR)
+        c = colors.get(n, t.NEUTRAL)
         count = f" · {counts[n]:,}" if counts and n in counts else ""
         items.append(
             f'<span class="sp-badge" style="--c:{c};--soft:{t.tint(c, 0.10)};--line:{t.tint(c, 0.30)}">'

@@ -14,7 +14,7 @@ UNKNOWN = "Unknown"
 
 ISSUE_COLUMNS = [
     "id", "iid", "title", "description", "state", "category", "category_source",
-    "category_confidence", "category_reason", "title_template",
+    "category_confidence", "category_confidence_pct", "category_reason", "title_template",
     "created_at", "updated_at", "closed_at", "due_date", "created_month", "closed_month",
     "resolution_days", "labels", "labels_text", "assignees", "assignee", "author",
     "closed_by", "milestone", "web_url", "issue_type", "confidential", "user_notes_count",
@@ -49,6 +49,7 @@ def _issue_to_row(issue: dict[str, Any], result: Classification, vocabulary: fro
         "category": result.category,
         "category_source": result.source,
         "category_confidence": result.confidence,
+        "category_confidence_pct": result.confidence_pct,
         "category_reason": result.reason,
         "title_template": title_template(title, vocabulary),
         "created_at": issue.get("created_at"),

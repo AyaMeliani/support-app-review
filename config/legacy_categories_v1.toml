@@ -1,0 +1,143 @@
+# ---------------------------------------------------------------------------
+# Sparrow issue classification rules
+# ---------------------------------------------------------------------------
+# Every issue gets EXACTLY ONE category. Signals are scored, strongest first:
+#
+#   1. Labels (confidence HIGH)
+#        - `labels`: exact label names. Matching ignores case, accents, spaces,
+#          "-" and "_" ("add-user", "Add User" and "add_user" are equal).
+#        - scoped labels: with `scoped_label_prefix = "Type"`, a label such as
+#          "Type::Billing" that is not mapped below becomes its own category.
+#        - `label_keywords`: groups of words; a label containing ALL words of a
+#          group matches (e.g. ["project", "user"] matches "project-user").
+#          MEDIUM alone, HIGH when the title agrees.
+#   2. Title (confidence MEDIUM)
+#        - `signatures`: combinations of CONCEPTS (defined in [concepts]) that
+#          must all appear in the title. The longest matching signature wins,
+#          so "Add new user to project" -> ADD+USER+PROJECT beats CREATE+USER.
+#          Names, e-mails, IDs, dates and numbers are removed first, so
+#          "Add user John to project ABC" and "Add Sarah to workspace X-12"
+#          look the same to the classifier.
+#        - `patterns`: regular expressions tried on the lower-case, accent-free
+#          title AND on its entity-free shape ("add <name> to <name>"), for
+#          shapes concepts can't express.
+#        - `keywords`: weak single words (confidence LOW).
+#   3. Description: same signatures, weaker (confidence LOW).
+#   4. Similar titles: an issue nothing matched, whose title shares >= 50 % of
+#      its words with issues already classified, inherits their category (LOW).
+#   5. Otherwise -> `default_category`.
+#
+# `priority` is added to title/description scores to break real conflicts
+# (e.g. "Error when creating a project" is a Technical Issue, not a request).
+#
+# Use the "Classification details" section of the dashboard, or
+#     python scripts/inspect_labels.py
+# to see unmapped labels and recurring title patterns, then extend this file.
+# Changes apply on the next browser refresh, no restart needed.
+#
+# `color` is optional; default colours live in sparrow_dashboard/theme.py.
+# ---------------------------------------------------------------------------
+
+default_category = "Others"
+scoped_label_prefix = "Type"
+use_title = true
+use_description = true
+use_similarity = true
+similarity_threshold = 0.5
+min_score = 20
+
+# ---------------------------------------------------------------------------
+# Concepts: synonyms (English + French) that mean the same thing.
+# Plural / -ed / -ing endings are tolerated automatically.
+# ---------------------------------------------------------------------------
+[concepts]
+ADD = ["add", "grant", "give", "invite", "assign", "include", "enrol", "enroll",
+       "attach", "ajouter", "ajout", "ajoute", "donner", "inviter", "rattacher", "affecter"]
+REMOVE = ["remove", "delete", "revoke", "offboard", "deactivate", "disable", "supprimer",
+          "retirer", "desactiver", "revoquer"]
+CREATE = ["create", "creation", "new", "set up", "setup", "open", "register", "provision", "onboard", "onboarding",
+          "creer", "nouveau", "nouvel", "nouvelle", "ouvrir", "ouverture"]
+USER = ["user", "member", "account", "person", "people", "colleague", "employee", "contributor",
+        "developer", "utilisateur", "collaborateur", "membre", "compte", "personne", "login",
+        "username"]
+ACCESS = ["access", "permission", "right", "role", "privilege", "acces", "droit", "habilitation"]
+PROJECT = ["project", "workspace", "repo", "repository", "space", "projet", "espace", "depot", "group"]
+DATA = ["data", "dataset", "file", "csv", "excel", "xlsx", "table", "records", "donnee", "fichier",
+        "database", "report", "dump"]
+IMPORT = ["import", "upload", "ingest", "ingestion", "load data", "load file",
+          "loading", "feed", "integrate", "integration", "push data", "importer", "charger",
+          "chargement", "televerser", "deposer", "alimenter", "alimentation"]
+EXPORT = ["export", "extract", "extraction", "download", "dump", "retrieve",
+          "pull data", "get data", "exporter", "extraire", "telecharger", "recuperer"]
+PROBLEM = ["error", "bug", "crash", "fail", "failure", "failed", "failing", "broken", "not working",
+           "does not work", "doesn t work", "doesnt work", "dont work", "don t work", "cannot",
+           "can t", "cant", "unable", "impossible", "exception", "timeout", "time out", "down",
+           "outage", "issue with", "problem", "incident", "slow", "freeze", "stuck", "blocked",
+           "erreur", "panne", "plante", "bloque", "probleme", "ne marche pas", "ne fonctionne pas",
+           "fonctionne plus", "marche plus", "lent", "wrong", "incorrect", "missing",
+           "manquant", "faux"]
+QUESTION = ["how to", "how do", "how can", "how should", "how does", "is it possible", "question",
+            "help", "need help", "what is", "where can", "where is", "guidance", "explain",
+            "comment faire", "comment je", "comment on", "comment puis", "est ce que", "aide", "besoin d aide", "pourquoi"]
+
+# ---------------------------------------------------------------------------
+# Categories (order = tie-break priority + legend order)
+# ---------------------------------------------------------------------------
+[[categories]]
+name = "Technical Issue"
+priority = 25
+labels = ["Technical Issue", "Type::Technical Issue", "bug", "incident", "defect", "error",
+          "technical", "tech", "outage", "regression", "erreur"]
+label_keywords = [["bug"], ["incident"], ["technical"], ["error"], ["failure"]]
+signatures = [["PROBLEM"]]
+
+[[categories]]
+name = "Add User To Project"
+labels = ["Add User To Project", "Type::Add User To Project", "add user", "user access",
+          "project user", "project-user", "user-request", "access request", "add-user"]
+label_keywords = [["user", "project"], ["access"], ["member"], ["add", "user"], ["permission"]]
+signatures = [["ADD", "USER", "PROJECT"], ["ADD", "ACCESS", "PROJECT"], ["ACCESS", "PROJECT"],
+              ["ADD", "ACCESS"], ["ADD", "USER"], ["ACCESS", "USER"], ["ADD", "PROJECT"]]
+patterns = ['\b(add|grant|give)\b\s+\w+(\s+\w+)?\s+(to|on|in|into)\s+(the\s+)?(project|workspace|repo|group)\b',
+            # entity-aware: matched on the title shape, e.g. "Please add Alice to Atlas"
+            # -> "please add <name> to <name>"
+            '\b(add|invite|ajouter)\s+<(name|email)>\s+(to|in|on|into|au|a|dans)\s+<(name|id)>']
+
+[[categories]]
+name = "Create New Project"
+labels = ["Create New Project", "Type::Create New Project", "new project", "new-project",
+          "project creation", "project-creation", "create-project"]
+label_keywords = [["new", "project"], ["project", "creation"], ["create", "project"]]
+signatures = [["CREATE", "PROJECT"]]
+
+[[categories]]
+name = "Create New User"
+labels = ["Create New User", "Type::Create New User", "new user", "new-user", "user creation",
+          "create-user", "new account", "onboarding"]
+label_keywords = [["new", "user"], ["user", "creation"], ["create", "user"], ["new", "account"],
+                  ["onboarding"]]
+signatures = [["CREATE", "USER"]]
+
+[[categories]]
+name = "Data In"
+labels = ["Data In", "Type::Data In", "data-in", "data-ingestion", "import", "upload", "ingestion"]
+label_keywords = [["data", "in"], ["import"], ["upload"], ["ingestion"]]
+signatures = [["IMPORT", "DATA"], ["IMPORT"]]
+patterns = ['^data\s*in\b']
+
+[[categories]]
+name = "Data Out"
+labels = ["Data Out", "Type::Data Out", "data-out", "export", "data-extraction", "extraction",
+          "download"]
+label_keywords = [["data", "out"], ["export"], ["extraction"], ["extract"]]
+signatures = [["EXPORT", "DATA"], ["EXPORT"]]
+patterns = ['^data\s*out\b']
+
+# Observed in the GitLab data: several tickets are "how to / how can I" questions.
+[[categories]]
+name = "Question / How-To"
+priority = -10
+labels = ["question", "Type::Question", "how-to", "howto", "support question", "help"]
+label_keywords = [["question"], ["how", "to"]]
+signatures = [["QUESTION"]]
+patterns = ['\?\s*$']

@@ -243,7 +243,7 @@ def confidence_bar(counts: pd.Series) -> go.Figure:
             continue
         fig.add_bar(
             y=[""], x=[n], name=f"{level}", orientation="h",
-            marker=dict(color=t.CONFIDENCE_COLORS.get(level, t.OTHERS_COLOR), line=dict(color=t.SURFACE, width=2)),
+            marker=dict(color=t.CONFIDENCE_COLORS.get(level, t.NEUTRAL), line=dict(color=t.SURFACE, width=2)),
             text=f"{level} · {n / total:.0%}" if n / total >= 0.07 else "", textposition="inside",
             insidetextanchor="middle", textangle=0,
             textfont=dict(color="white", size=12),

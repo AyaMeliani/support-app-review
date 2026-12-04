@@ -40,21 +40,29 @@ sparrow_dashboard/
   gitlab_client.py             GitLab API: auth, pagination, retries, errors
   processing.py                Data cleaning: raw GitLab JSON -> tidy, classified DataFrame
   classifier.py                Classification engine (no Streamlit; reusable from scripts)
+  comparison.py                Before/after comparison and random sample for quality checks
+  legacy_classifier.py         The old v1 engine, kept ONLY for the before/after comparison
   metrics.py                   Analytics: filters, KPIs, comparisons, trends, backlog, resolution
   charts.py                    Visualisation: Plotly figures
-  theme.py                     Central colours (CATEGORY_COLORS, status colours) and CSS
+  theme.py                     Status colours, spare category colours and CSS
   components.py                HTML UI pieces: header, KPI cards, sections, badges, empty states
   filters_ui.py                Sidebar filter widgets and reset
   demo.py                      Realistic synthetic data for previewing without GitLab
-config/categories.toml         Classification rules  <- edit this to change categories
-scripts/inspect_labels.py      CLI: labels, recurring title patterns and classification results
+config/categories.toml         Classification rules and category colours  <- edit this to change categories
+config/overrides.toml          Manual category per issue (iid = "Category"), wins over every rule
+config/legacy_categories_v1.toml  Rules of the v1 engine (before/after comparison only)
+scripts/analyze_issues.py      Full analysis report of the real issues (keywords, topics, taxonomy, checks)
+scripts/inspect_labels.py      Quick console check: labels, classification, low-confidence titles
+reports/                       Output of analyze_issues.py (git-ignored: contains issue titles)
 tests/                         pytest suite (classifier, metrics, pagination)
 ```
 
 ## 3. Requirements
 
 * Python 3.11 or later (the categories file is read with the built-in `tomllib`)
-* `streamlit`, `pandas`, `plotly`, `requests` and `python-dotenv` (see `requirements.txt`)
+* `streamlit`, `pandas`, `plotly`, `requests`, `python-dotenv` and `scikit-learn` (see `requirements.txt`).
+  scikit-learn finds similar issues for the classification; it runs locally. Without it, the app still
+  works and falls back to a simpler word-overlap similarity.
 
 ```bash
 python -m venv .venv
@@ -109,58 +117,98 @@ To preview without GitLab access: `SPARROW_DEMO_MODE=true streamlit run app.py`
 
 ## 7. How issues are classified
 
-Each issue gets **exactly one** category. Signals are scored, strongest first,
-and each result has a **confidence** and a **reason**:
+Each issue gets **exactly one real category**. There is no "Others" or "Unknown" category.
+Everything runs locally; issue content is never sent to an external service.
 
-| Signal | Example | Confidence |
+**Order of decision**
+
+| Step | What is used | Confidence |
 |---|---|---|
-| 1. **GitLab label**: exact name, or a scoped label `Type::X` | `bug` → Technical Issue | **High** |
-| 1b. **Label keywords**: a label containing all the words of a group | `project-user` → Add User To Project | Medium (High if the title agrees) |
-| 2. **Title pattern**: a combination of *concepts* in the title | "Add user John to project X" → ADD + USER + PROJECT | **Medium** |
-| 3. **Description**: the same concepts, as weaker evidence | | Low |
-| 4. **Similar titles**: shares at least 50% of its words with already-classified issues | | Low |
-| 5. Nothing matched → **Others** | "oui", "test" | None |
+| 0. **Manual override** | `config/overrides.toml` (`412 = "Storage / MinIO"`), then a GitLab label `category::<name>` | **Manual** |
+| 1. **Score of each category** | GitLab labels ×3, title ×3, issue-template sections ×2 (headings, `**Field:**` lines, ticked `[x]` boxes), rest of the description ×1 | High / Medium / Low |
+| 2. **Similar issues** | No rule matched: TF-IDF + cosine similarity with the issues already classified (nearest neighbours, scikit-learn) | Low (Medium if very similar) |
+| 3. **Fallback** | Empty title and nothing similar ("oui", "Urgent !!!"): the most frequent category | Low |
 
-**Why different titles end up in the same category.** Before matching, titles
-are normalised: lower-cased, accents removed, and e-mails, URLs, UUIDs, dates,
-`#refs`, numbers, IDs such as `PX-204`, and quoted or capitalised names are
-removed. Then synonyms (English and French) are mapped to **concepts**, for
-example ADD = add / grant / invite / ajouter, and USER = user / member /
-account / utilisateur. "Add user John to project X", "Grant Sarah access to
-workspace ALPHA-12" and "Ajouter Ahmed au projet Atlas" therefore all become
-the same business type. Categories describe the *type* of request, never the
-entity it mentions.
+**The score.** Inside each field, a category earns points for:
+* a **signature**, which is a combination of *concepts* that must all be present (ADD + USER + PROJECT);
+* a **pattern** (regular expression);
+* **strong keywords**, which are decisive words such as tool names (`minio`, `grafana`, `k8s`);
+* **keywords**, which are synonyms, variants, abbreviations and common typos.
 
-Labels always beat title signals. `priority` breaks real conflicts: "Error when
-creating a project" is a Technical Issue, not a project request.
+Labels earn points when they match exactly or contain a word group. The total is multiplied by the
+category's `weight`. The best score wins, and the category listed first wins a tie.
 
-**Tuning against real data.** Open **🔎 Classification details**, or run
-`python scripts/inspect_labels.py`:
-* *Per-issue details*: check each issue's detected category, confidence and reason.
-* *Recurring title patterns*: titles that share the same leading words once entities are removed. A large group still in "Others" is a candidate for a new rule.
-* *GitLab labels*: labels that are not mapped yet.
+**Normalisation.** The text is put in lower case, and accents and punctuation are removed. Names,
+e-mails, IDs (`PX-204`), dates and numbers are masked, but `k8s`, `s3` and `2fa` are kept. Plural and
+verb endings are tolerated in both English and French: user/users, export/exported,
+ajout/ajouter/ajoutée. Concepts group synonyms in both languages, so "Add user John to project X",
+"Grant Sarah access to workspace ALPHA-12" and "Ajouter Ahmed au projet Atlas" all land in the same
+category. In descriptions, code blocks, logs, quoted lines and *unticked* template options are ignored.
+
+**Confidence (0–100).** The score combines how strong the evidence is with how far ahead the winner is
+of the runner-up. Thresholds are in `[confidence]`. When two categories are close, the reason says so,
+for example `title: 'minio'  (runner-up: Access & Permissions)`. On the demo data, whose true category is
+known, the High results were 100 % right, Medium 92 % and Low 76 %. That is why the Low ones are the
+ones to check.
+
+**Checking and correcting**
+* **Issue details** table: *Confidence* and *Why this category* columns, plus a **⚠️ Low confidence only** toggle.
+* **🔎 Classification details**:
+  * per-issue details;
+  * **Before / after**, comparing the v1 engine with the current one;
+  * a **Random sample (30)**;
+  * recurring title patterns among low-confidence issues;
+  * labels that are not mapped yet.
+* To fix one issue, add `<iid> = "<Category>"` to `config/overrides.toml`, or put the GitLab label
+  `category::<name>` on it. To fix a group of issues, add a keyword in `config/categories.toml`.
+
+**Analysing the real issues.** `python scripts/analyze_issues.py` writes `reports/analyse_issues_<date>.md`
+and a CSV that opens in Excel. The report covers:
+* an overview;
+* all labels, including scoped ones such as `type::` and `team::`;
+* issue-template sections;
+* the most frequent words and 2–3 word expressions in French and English;
+* acronyms and tool names the rules don't know yet;
+* topics matched by the rules;
+* automatic topic groups (TF-IDF + KMeans), with 10 real titles each;
+* the taxonomy with counts, confidence and 10 examples per category;
+* before / after;
+* 30 random issues;
+* the low-confidence issues.
+
+The report contains issue titles, so `reports/` is git-ignored.
 
 ## 8. Adding or changing categories
 
-Edit `config/categories.toml`. No code changes are needed, and the changes apply on the next browser refresh:
+Edit `config/categories.toml`. No code change is needed, and changes apply on the next browser refresh.
+Write terms in lower case without accents.
 
 ```toml
 [concepts]
-ACCESS = ["access", "permission", "right", "role", "acces", "droit"]
+INCREASE = ["increase", "augmenter", "plus de", "upgrade"]
+RESOURCE = ["quota", "cpu", "ram", "memory", "memoire", "disk", "disque"]
 
 [[categories]]
-name = "Access Request"                       # name shown in the dashboard
-labels = ["access", "Type::Access Request"]   # exact GitLab labels   -> High
-label_keywords = [["access"], ["permission"]] # words inside a label  -> Medium/High
-signatures = [["ACCESS"], ["ADD", "ACCESS"]]  # concepts in the title -> Medium
-patterns = ['^request access']             # regex on title / title shape
-keywords = ["vpn"]                            # weak single words     -> Low
-priority = 0                                  # tie-breaker bonus
-color = "#c2410c"                             # optional
+name = "Quotas & Resources"               # name shown in the dashboard
+description = "More quota, CPU, RAM..."   # shown in the analysis report
+color = "#A21CAF"                         # fixed colour: chart, legend, badges, tables
+weight = 1.0                              # multiplies the score (0.8 = loses ties more easily)
+labels = ["quota", "resources"]           # exact GitLab labels (case / accents / - _ ignored)
+label_keywords = [["quota"]]              # words inside a label
+signatures = [["INCREASE", "RESOURCE"]]   # all these concepts present
+patterns = ['^quota\b']                    # regex on title / template sections
+strong_keywords = ["quota", "quotas"]     # decisive words
+keywords = ["limit", "limite", "capacity"] # supporting words, typos, abbreviations
 ```
 
-* Default colours are in `sparrow_dashboard/theme.py` (`CATEGORY_COLORS`). A category keeps the same colour in every chart, badge and table, whatever the filters. The palette was checked for colour-blind readers, and it avoids the status colours (blue = total, green = closed, orange = open, red = attention).
-* Keep it to a handful of business categories. "Others" should only hold issues that really can't be classified.
+* **Order matters.** It breaks ties and sets the stacking order of the monthly chart, where the first
+  category is at the bottom.
+* **Colours.** Use one vivid colour per category, and no grey. The current palette was checked with a
+  colour-vision-deficiency validator in the order of the file, so neighbouring segments stay distinct
+  for colour-blind readers. If you reorder the categories or add one, pick a colour that differs
+  clearly from its neighbours.
+* **Unused categories.** A category with 0 issues in the analysis report can be deleted. A topic group
+  with no fitting category deserves a new one.
 
 ## 9. Refreshing the data
 

@@ -18,7 +18,8 @@ from sparrow_dashboard import charts
 from sparrow_dashboard import components as ui
 from sparrow_dashboard import metrics as m
 from sparrow_dashboard import theme as t
-from sparrow_dashboard.classifier import CONFIDENCE_ORDER, ClassifierConfig, discover_patterns
+from sparrow_dashboard.classifier import CONFIDENCE_ORDER, LOW, ClassifierConfig, discover_patterns
+from sparrow_dashboard.comparison import before_after, legacy_categories, random_sample
 from sparrow_dashboard.config import ConfigError, Settings, load_settings
 from sparrow_dashboard.filters_ui import render_filters
 from sparrow_dashboard.gitlab_client import GitLabClient, GitLabError, ProjectSnapshot
@@ -45,9 +46,19 @@ def _fetch_snapshot(settings: Settings) -> ProjectSnapshot:
 
 @st.cache_data(show_spinner=False)
 def _build_frame(_snapshot: ProjectSnapshot, fetched_at: datetime, categories_file: str,
-                 categories_mtime: float, tz: str) -> pd.DataFrame:
-    """Cached per refresh and per rules-file version (``_snapshot`` is not hashed)."""
+                 rules_version: tuple[float, float], tz: str) -> pd.DataFrame:
+    """Cached per refresh and per version of the rules / overrides files (``_snapshot`` is not hashed)."""
     return build_issues_frame(_snapshot.issues, ClassifierConfig.from_file(Path(categories_file)), tz)
+
+
+@st.cache_data(show_spinner=False)
+def _legacy_categories(_snapshot: ProjectSnapshot, fetched_at: datetime) -> list[str] | None:
+    """Categories of the v1 engine, for the before/after comparison."""
+    return legacy_categories(_snapshot.issues)
+
+
+def _mtime(path: Path) -> float:
+    return path.stat().st_mtime if path.exists() else 0.0
 
 
 def _fatal(message: str, detail: str | Exception | None = None) -> None:
@@ -113,6 +124,7 @@ with st.sidebar:
                  help="Fetch the latest issues from GitLab now instead of waiting for the cache to expire."):
         fetch_cached.clear()
         _build_frame.clear()
+        _legacy_categories.clear()
 
 try:
     with st.spinner("Loading issues from GitLab… (large projects can take a minute on first load)"):
@@ -124,8 +136,9 @@ except Exception as exc:  # unexpected - still show something readable
 
 try:
     classifier = ClassifierConfig.from_file(settings.categories_file)
-    rules_mtime = settings.categories_file.stat().st_mtime if settings.categories_file.exists() else 0.0
-    df = _build_frame(snapshot, snapshot.fetched_at, str(settings.categories_file), rules_mtime, settings.timezone)
+    overrides_file = settings.categories_file.with_name("overrides.toml")
+    rules_version = (_mtime(settings.categories_file), _mtime(overrides_file))
+    df = _build_frame(snapshot, snapshot.fetched_at, str(settings.categories_file), rules_version, settings.timezone)
 except Exception as exc:
     _fatal(f"Could not apply the classification rules in `{settings.categories_file}`: {exc}", exc)
 
@@ -335,9 +348,17 @@ with st.container(key="card_deep"):
 ui.section("Issue details", "Every issue matching the filters. Click a column to sort; the link opens GitLab.",
            "🗂️", t.BLUE_SOFT)
 with st.container(key="card_table"):
-    scope = st.segmented_control("Show", ["Created in period", "All matching filters"],
-                                 default="Created in period", key="table_scope", label_visibility="collapsed")
+    left, right = st.columns([3, 2])
+    with left:
+        scope = st.segmented_control("Show", ["Created in period", "All matching filters"],
+                                     default="Created in period", key="table_scope", label_visibility="collapsed")
+    with right:
+        low_only = st.toggle("⚠️ Low confidence only", key="table_low",
+                             help="Show only issues whose category is uncertain, to check them. Fix a wrong one "
+                                  "with config/overrides.toml or a GitLab label category::<name>.")
     rows = created if scope != "All matching filters" else base
+    if low_only:
+        rows = rows[rows["category_confidence"] == LOW]
     if rows.empty:
         ui.empty_state()
     else:
@@ -345,27 +366,29 @@ with st.container(key="card_table"):
             "ID": rows["iid"],
             "Title": rows["title"],
             "Category": rows["category"],
+            "Confidence": rows["category_confidence"].map(t.CONFIDENCE_BADGES).fillna("")
+            + "  " + rows["category_confidence_pct"].astype(str) + "%",
+            "Why this category": rows["category_reason"],
             "State": rows["state"].map(t.STATE_BADGES).fillna(rows["state"]),
             "Created": rows["created_at"],
-            "Closed": rows["closed_at"],
+            # pre-formatted as text: recent Streamlit versions ignore Styler formats on empty dates
+            "Closed": rows["closed_at"].dt.strftime("%Y-%m-%d").fillna("—"),
             "Assignee": rows["assignee"],
             "Labels": rows["labels_text"].replace("", "—"),
-            "Resolution (days)": rows["resolution_days"],
+            "Resolution (days)": rows["resolution_days"].map(lambda v: "—" if pd.isna(v) else f"{v:.1f} d"),
             "GitLab": rows["web_url"],
         })
 
         def _cat_style(value: str) -> str:
-            c = colors.get(value, t.OTHERS_COLOR)
+            c = colors.get(value, t.NEUTRAL)
             return f"background-color: {t.tint(c, 0.16)}; color: {t.TEXT}; font-weight: 600; border-left: 4px solid {c}"
 
         def _state_style(value: str) -> str:
-            c = t.GREEN if "Closed" in value else t.ORANGE if "Open" in value else t.OTHERS_COLOR
+            c = t.GREEN if "Closed" in value else t.ORANGE if "Open" in value else t.NEUTRAL
             return f"color: {c}; font-weight: 600"
 
         styled = (
             view.style.map(_cat_style, subset=["Category"]).map(_state_style, subset=["State"])
-            .format({"Closed": lambda v: "—" if pd.isna(v) else f"{v:%Y-%m-%d}",
-                     "Resolution (days)": lambda v: "—" if pd.isna(v) else f"{v:.1f} d"})
         )
         st.caption(f"{len(view):,} issue(s)")
         st.dataframe(
@@ -373,6 +396,7 @@ with st.container(key="card_table"):
             column_config={
                 "ID": st.column_config.NumberColumn("ID", format="#%d", width="small"),
                 "Title": st.column_config.TextColumn("Title", width="medium"),
+                "Why this category": st.column_config.TextColumn("Why this category", width="medium"),
                 "Created": st.column_config.DatetimeColumn("Created", format="YYYY-MM-DD"),
                 "Resolution (days)": "Resolution",
                 "GitLab": st.column_config.LinkColumn("GitLab", display_text="Open ↗", width="small"),
@@ -389,18 +413,20 @@ with st.container(key="card_table"):
 st.write("")
 with st.expander("🔎 Classification details — validate and improve how issues are categorised"):
     conf = m.confidence_breakdown(df)
-    others = df[df["category"] == classifier.default_category]
+    total = len(df)
     c = st.columns(4)
-    c[0].metric("Issues classified", f"{len(df) - len(others):,} / {len(df):,}")
-    c[1].metric(f"In “{classifier.default_category}”", f"{len(others) / len(df):.0%}")
-    c[2].metric("High confidence", f"{conf.get('High', 0) / len(df):.0%}")
+    c[0].metric("Issues classified", f"{total:,} / {total:,}", help="Every issue gets a real category.")
+    c[1].metric("High or manual confidence", f"{(conf.get('High', 0) + conf.get('Manual', 0)) / total:.0%}")
+    c[2].metric("Low confidence (to check)", f"{conf.get('Low', 0):,}")
     c[3].metric("Categories in use", f"{df['category'].nunique():,}")
-    st.caption("Confidence — **High**: matched a GitLab label · **Medium**: strong title pattern or label "
-               "keyword · **Low**: description or similarity to other titles only · **None**: nothing matched.")
+    st.caption("Confidence — **Manual**: forced by `config/overrides.toml` or a `category::` label · **High**: "
+               "strong, unambiguous evidence (e.g. label + title) · **Medium**: clear title or template evidence · "
+               "**Low**: weak or ambiguous evidence, or chosen from similar issues: worth a check.")
     _chart(charts.confidence_bar(conf))
 
-    tab_issues, tab_patterns, tab_labels, tab_quality = st.tabs(
-        ["Per-issue details", "Recurring title patterns", "GitLab labels", "Data quality"])
+    tab_issues, tab_ba, tab_sample, tab_patterns, tab_labels, tab_quality = st.tabs(
+        ["Per-issue details", "Before / after", "Random sample (30)", "Recurring title patterns", "GitLab labels",
+         "Data quality"])
     with tab_issues:
         a, b, q = st.columns([2, 2, 3])
         f_cat = a.multiselect("Category", category_order, key="dbg_cat", placeholder="All categories")
@@ -417,19 +443,53 @@ with st.expander("🔎 Classification details — validate and improve how issue
                 "ID": dbg["iid"], "Issue title": dbg["title"], "GitLab labels": dbg["labels_text"].replace("", "—"),
                 "Detected category": dbg["category"],
                 "Confidence": dbg["category_confidence"].map(t.CONFIDENCE_BADGES),
+                "Score": dbg["category_confidence_pct"],
                 "Classification reason": dbg["category_reason"], "Signal": dbg["category_source"],
                 "Title pattern": dbg["title_template"],
             }),
             hide_index=True, width="stretch", height=min(480, 40 + 35 * max(len(dbg), 1)),
             column_config={"ID": st.column_config.NumberColumn(format="#%d", width="small"),
+                           "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
+                                                                    format="%d"),
                            "Issue title": st.column_config.TextColumn(width="large")},
+        )
+    with tab_ba:
+        before = _legacy_categories(snapshot, snapshot.fetched_at)
+        if before is None:
+            st.info("The v1 engine files were removed, so the “before” column is empty.")
+        st.caption("**Before** = the v1 rules (labels and a few title patterns, with an “Others” bucket). "
+                   "**After** = the current rules, overrides and similar-issue matching. All issues, no filter.")
+        ba = before_after(before, df["category"], category_order)
+        st.dataframe(
+            ba, hide_index=True, width="stretch",
+            column_config={"Share after": st.column_config.ProgressColumn("Share after", min_value=0, max_value=1,
+                                                                          format="percent"),
+                           "Change": st.column_config.NumberColumn(format="%+d")},
+        )
+    with tab_sample:
+        st.caption("30 issues drawn at random, to judge the quality of the classification by eye. "
+                   "Draw another sample to check more.")
+        seed = st.session_state.setdefault("dbg_seed", 0)
+        if st.button("🎲 Draw another sample", key="dbg_redraw"):
+            st.session_state["dbg_seed"] = seed = seed + 1
+        smp = random_sample(df, 30, seed)
+        st.dataframe(
+            pd.DataFrame({
+                "ID": smp["iid"], "Issue title": smp["title"], "Category": smp["category"],
+                "Confidence": smp["category_confidence"].map(t.CONFIDENCE_BADGES),
+                "Score": smp["category_confidence_pct"], "Why": smp["category_reason"],
+                "GitLab": smp["web_url"],
+            }),
+            hide_index=True, width="stretch", height=40 + 35 * len(smp),
+            column_config={"ID": st.column_config.NumberColumn(format="#%d", width="small"),
+                           "GitLab": st.column_config.LinkColumn(display_text="Open ↗", width="small")},
         )
     with tab_patterns:
         st.caption("Titles grouped by their leading meaningful words, once names, e-mails, IDs, dates and numbers "
-                   "are removed. Groups that mostly land in “Others” are good candidates for a new rule in "
+                   "are removed. Groups of low-confidence issues are good candidates for a new keyword in "
                    f"`{settings.categories_file.name}`.")
-        only_others = st.toggle(f"Only issues in “{classifier.default_category}”", value=True, key="dbg_pat_others")
-        src = others if only_others else df
+        only_low = st.toggle("Only low-confidence issues", value=True, key="dbg_pat_low")
+        src = df[df["category_confidence"] == LOW] if only_low else df
         patterns = discover_patterns(src["title"].tolist(), src["category"].tolist(), min_size=2,
                                      vocabulary=classifier.vocabulary)
         if not patterns:
@@ -449,7 +509,7 @@ with st.expander("🔎 Classification details — validate and improve how issue
         if usage.empty:
             ui.empty_state("No issue in this project carries a GitLab label.",
                            "Classification therefore relies on titles and descriptions. Adding labels such as "
-                           "“Type::Data In” would give High-confidence results.", "🔖")
+                           "“category::Data In” forces a category.", "🔖")
         else:
             st.caption("Unmapped labels first. Add relevant ones to `labels` or `label_keywords` in the rules file.")
             st.dataframe(usage, hide_index=True, width="stretch")
@@ -457,4 +517,5 @@ with st.expander("🔎 Classification details — validate and improve how issue
         notes = data_quality_notes(df)
         for note in notes or ["No data quality issue detected."]:
             st.markdown(f"- {note}")
-        st.markdown(f"Rules file: `{settings.categories_file}`")
+        st.markdown(f"Rules file: `{settings.categories_file}` · manual overrides: `{overrides_file}` "
+                    f"({len(classifier.overrides)} issue(s))")

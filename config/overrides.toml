@@ -1,0 +1,13 @@
+# ---------------------------------------------------------------------------
+# Manual category overrides - they win over every rule.
+# ---------------------------------------------------------------------------
+# One line per issue:  <issue number (iid)> = "<category name>"
+# The category must exist in categories.toml (a label alias such as "minio" works too).
+# Alternative without touching this file: put the GitLab label  category::<name>
+# on the issue (e.g. category::minio or "category::Data Out").
+#
+# Example:
+# 412 = "Storage / MinIO"
+# 87  = "Data Out"
+
+[overrides]

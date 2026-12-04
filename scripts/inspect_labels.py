@@ -1,7 +1,6 @@
 """Inspect labels, title patterns and classification results of the GitLab project.
 
-Use this once when setting up the dashboard to decide which labels should map
-to which issue type in ``config/categories.toml``.
+Quick console check. For the full analysis report use ``scripts/analyze_issues.py``.
 
     python scripts/inspect_labels.py
 """
@@ -59,16 +58,18 @@ def main() -> int:
     print("\nConfidence:")
     print(df["category_confidence"].value_counts().to_string())
 
-    others = df[df["category"] == config.default_category]
-    patterns = discover_patterns(others["title"].tolist(), min_size=2, vocabulary=config.vocabulary)
-    print(f"\nRecurring title patterns among '{config.default_category}' ({len(others)} issues):")
+    low = df[df["category_confidence"] == "Low"]
+    patterns = discover_patterns(low["title"].tolist(), low["category"].tolist(), min_size=2,
+                                 vocabulary=config.vocabulary)
+    print(f"\nRecurring title patterns among low-confidence issues ({len(low)} issues):")
     for pat in patterns[:30]:
         print(f"  {pat.count:5d}  {pat.key:35s}  e.g. {pat.examples[0]!r}")
     if not patterns:
         print("  (none)")
-    print(f"\nSample of titles still in '{config.default_category}':")
-    for title in others["title"].head(25):
-        print(f"  - {title}")
+    print("\nSample of low-confidence issues:")
+    for row in low.head(25).itertuples():
+        print(f"  - #{row.iid} {row.title}  ->  {row.category}  ({row.category_reason})")
+    print("\nFull report (keywords, topic groups, before/after, random sample): python scripts/analyze_issues.py")
 
     scoped = sorted({lbl.split("::")[0] for lbls in df["labels"] for lbl in lbls if "::" in lbl})
     if scoped:
